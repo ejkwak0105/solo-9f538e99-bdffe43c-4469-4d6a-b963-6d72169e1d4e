@@ -25,7 +25,18 @@
     <button type="submit">设置静默截止时间</button>
     <button type="button" id="clear-silence" class="secondary">立即解除静默</button>
   </form>
-  <p class="hint">静默期内新触发只更新告警不通知；静默到期自动补发仍在触发且未通知的故障；此前已通知故障的恢复不受静默影响。</p>
+  <p class="hint">静默期内新触发只更新告警不通知；静默到期自动补发仍在触发且未通知的故障；此前已通知故障的恢复不受静默影响。静默中未通知的故障不计算确认时限。</p>
+</section>
+
+<section class="card">
+  <h2>确认时限设置（作用于后续新触发的轮次）</h2>
+  <form id="settings-form">
+    <label>确认时限（秒，0 表示关闭逾期升级）
+      <input type="number" id="ack-timeout" min="0" step="1" required>
+    </label>
+    <button type="submit">保存时限</button>
+  </form>
+  <p class="hint">触发通知经发件箱确认送达、且该轮仍在触发时才按此值固定该轮期限；已固定的期限不会被后续修改追溯更改。</p>
 </section>
 
 <section class="card">
@@ -33,7 +44,18 @@
   <table id="alerts-table">
     <thead>
       <tr><th>指纹</th><th>当前序号</th><th>状态</th><th>轮次</th><th>摘要</th>
-        <th>触发通知</th><th>恢复通知</th><th>更新时间</th></tr>
+        <th>触发通知</th><th>恢复通知</th><th>确认</th><th>升级</th><th>更新时间</th><th>操作</th></tr>
+    </thead>
+    <tbody></tbody>
+  </table>
+</section>
+
+<section class="card">
+  <h2>备班升级记录（按指纹 + 轮次）</h2>
+  <table id="escalations-table">
+    <thead>
+      <tr><th>指纹</th><th>轮次</th><th>升级状态</th><th>确认期限</th>
+        <th>升级通知号</th><th>创建时间</th><th>更新时间</th></tr>
     </thead>
     <tbody></tbody>
   </table>
@@ -44,7 +66,7 @@
   <table id="notifications-table">
     <thead>
       <tr><th>通知号</th><th>指纹</th><th>轮次</th><th>类型</th><th>状态</th>
-        <th>尝试次数</th><th>最近错误</th><th>入队时间</th><th>送达时间</th></tr>
+        <th>摘要</th><th>尝试次数</th><th>最近错误</th><th>入队时间</th><th>送达时间</th></tr>
     </thead>
     <tbody></tbody>
   </table>

@@ -18,6 +18,7 @@ class AppConfig:
     notifier_url: str = ""
     worker_interval_seconds: float = 0.0
     notify_timeout_seconds: float = 0.0
+    ack_timeout_seconds: float = -1.0
 
     def __post_init__(self) -> None:
         self.db_path = self.db_path or _env("ALERT_DB_PATH", "/data/alerts.db")
@@ -32,6 +33,11 @@ class AppConfig:
         self.notify_timeout_seconds = self.notify_timeout_seconds or float(
             _env("NOTIFY_TIMEOUT_SECONDS", "3")
         )
+        # Seed confirmation deadline for fresh databases. Runtime changes go
+        # through the settings table; a negative value means "use the built-in
+        # default". 0 disables overdue escalation.
+        if self.ack_timeout_seconds < 0:
+            self.ack_timeout_seconds = float(_env("ACK_TIMEOUT_SECONDS", "60"))
 
 
 @dataclass

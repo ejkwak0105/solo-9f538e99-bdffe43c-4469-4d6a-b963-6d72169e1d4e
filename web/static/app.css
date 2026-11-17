@@ -74,6 +74,11 @@ th { color: var(--muted); font-weight: 600; }
 .badge-firing, .badge-in_transit, .badge-pending { background: rgba(245,158,11,.18); color: var(--warn); }
 .badge-recovered, .badge-delivered, .badge-accepted { background: rgba(34,197,94,.18); color: var(--ok); }
 .badge-failed { background: rgba(239,68,68,.18); color: var(--bad); }
+.badge-escalation, .badge-in_flight { background: rgba(239,68,68,.22); color: var(--bad); }
+.badge-scheduled { background: rgba(56,189,248,.18); color: var(--accent); }
+.badge-cancelled_ack, .badge-cancelled_recovery { background: rgba(148,163,184,.18); color: var(--muted); }
+.ack-on { color: var(--ok); font-weight: 600; }
+.ack-btn { padding: 5px 10px; font-size: 12px; white-space: nowrap; }
 .silence-on { color: var(--warn); font-weight: 600; }
 .silence-off { color: var(--ok); }
 code { color: var(--accent); }

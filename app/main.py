@@ -47,6 +47,7 @@ class Worker(threading.Thread):
             try:
                 service.dispatch_pending(_conn, self._send)
                 service.sweep_silences(_conn)
+                service.sweep_escalations(_conn)
             except Exception as exc:  # worker must never die
                 print(f"[worker] tick failed: {exc!r}", flush=True)
             self._stop.wait(config.worker_interval_seconds)
@@ -87,6 +88,12 @@ class SilenceIn(BaseModel):
     reason: str = ""
 
 
+class SettingsIn(BaseModel):
+    # Confirmation time limit (seconds) for subsequent firing alerts. 0 or
+    # negative disables overdue escalation; existing deadlines stay untouched.
+    ack_timeout_seconds: float = Field(ge=0)
+
+
 # --------------------------------------------------------------------------- #
 # API
 # --------------------------------------------------------------------------- #
@@ -116,6 +123,41 @@ def get_alert_events(fingerprint: str) -> dict:
 @app.get("/api/notifications")
 def get_notifications() -> dict:
     return {"notifications": service.list_notifications(_conn)}
+
+
+@app.get("/api/escalations")
+def get_escalations() -> dict:
+    return {"escalations": service.list_escalations(_conn)}
+
+
+@app.post("/api/alerts/{fingerprint}/acknowledge")
+def acknowledge_alert(fingerprint: str, body: dict | None = None) -> dict:
+    # Round-scoped acknowledgement: the round may be given explicitly so an ack
+    # can never land on the wrong round after a re-trigger; omitting it targets
+    # the alert's current round.
+    body = body or {}
+    round_no = body.get("round")
+    if round_no is None:
+        pass
+    elif isinstance(round_no, bool) or not isinstance(round_no, int) or round_no < 1:
+        raise HTTPException(
+            status_code=422,
+            detail={"error": "invalid_payload", "message": "round must be a positive integer"},
+        )
+    try:
+        return service.acknowledge(_conn, fingerprint, round_no)
+    except service.Reject as exc:
+        raise HTTPException(status_code=409, detail={"error": exc.code, "message": exc.message})
+
+
+@app.get("/api/settings")
+def get_settings_state() -> dict:
+    return service.get_settings(_conn)
+
+
+@app.put("/api/settings")
+def put_settings_state(body: SettingsIn) -> dict:
+    return service.update_settings(_conn, body.ack_timeout_seconds)
 
 
 @app.get("/api/silence")

@@ -75,6 +75,41 @@ def received_nos():
     return {n["notification_no"]: n for n in data["notifications"]}
 
 
+def get_alert(fp):
+    return alert_status(fp)
+
+
+def get_escalations(fp=None):
+    _, data = http("GET", f"{BASE}/api/escalations")
+    rows = data["escalations"]
+    return [e for e in rows if fp is None or e["fingerprint"] == fp]
+
+
+def ack(fp, round_no=None, expect=None):
+    body = {} if round_no is None else {"round": round_no}
+    return http("POST", f"{BASE}/api/alerts/{fp}/acknowledge", body, expect=expect)
+
+
+def set_timeout(seconds, expect=None):
+    return http("PUT", f"{BASE}/api/settings",
+                {"ack_timeout_seconds": seconds}, expect=expect)
+
+
+def wait_escalation_status(fp, round_no, statuses, timeout=10.0):
+    if isinstance(statuses, str):
+        statuses = (statuses,)
+    def check():
+        for e in get_escalations(fp):
+            if e["round"] == round_no and e["status"] in statuses:
+                return e
+        return None
+    return wait_until(f"{fp} r{round_no} escalation in {statuses}", check, timeout)
+
+
+def wait_received_no(no, timeout=10.0):
+    return wait_until(f"receiver has {no}", lambda: received_nos().get(no), timeout)
+
+
 def wait_delivered(fp, expected_count, timeout=10.0):
     def check():
         rows = sorted(outbox_rows(fp), key=lambda r: r["id"])
@@ -349,6 +384,195 @@ class E2ETestCase(unittest.TestCase):
              {"fingerprint": fp, "seq": 2, "kind": "firing", "summary": "late again"},
              expect=409)
         self.assertEqual(alert_status(fp)["status"], "recovered")
+
+    # ------------------------------------------------------------------ #
+    # Acknowledgement + overdue backup escalation
+    # ------------------------------------------------------------------ #
+    def test_09_ack_before_deadline_cancels_pending_escalation(self):
+        fp = "svc/ack-ok"
+        set_timeout(30)
+        http("POST", f"{BASE}/api/events",
+             {"fingerprint": fp, "seq": 1, "kind": "firing", "summary": "need ack"},
+             expect=200)
+        wait_delivered(fp, 1)
+        esc = wait_escalation_status(fp, 1, "scheduled")
+        self.assertIsNotNone(esc["deadline_ts"])
+        self.assertIsNone(esc["notification_no"])
+
+        # on-call engineer confirms: scheduled escalation is cancelled
+        _, result = ack(fp, 1, expect=200)
+        self.assertTrue(result["cancelled"])
+        self.assertEqual(result["escalation"]["status"], "cancelled_ack")
+        self.assertEqual(get_alert(fp)["acknowledged_at"] is not None, True)
+
+        # duplicate ack is idempotent and nothing changes afterwards
+        _, again = ack(fp, 1, expect=200)
+        self.assertEqual(again["result"], "already_acknowledged")
+        time.sleep(0.4)
+        self.assertEqual(get_escalations(fp)[0]["status"], "cancelled_ack")
+        # no escalation notification was ever enqueued or received
+        self.assertNotIn(f"{fp}#r1:escalation", received_nos())
+
+    def test_10_overdue_unacked_fires_escalation_with_stable_number(self):
+        fp = "svc/overdue"
+        set_timeout(1)
+        http("POST", f"{BASE}/api/events",
+             {"fingerprint": fp, "seq": 1, "kind": "firing", "summary": "nobody home"},
+             expect=200)
+        wait_delivered(fp, 1)
+        wait_escalation_status(fp, 1, "scheduled")
+
+        # deadline passes while still firing and unacked: escalation goes out
+        esc = wait_escalation_status(fp, 1, ("in_flight", "delivered"), timeout=8)
+        no = esc["notification_no"]
+        self.assertEqual(no, f"{fp}#r1:escalation")
+        wait_received_no(no)
+        recv = received_nos()[no]
+        self.assertEqual(recv["kind"], "escalation")
+        self.assertIn("备班升级", recv["summary"])
+        wait_escalation_status(fp, 1, "delivered")
+
+        # late acknowledgement must NOT erase the escalation record
+        _, late = ack(fp, 1, expect=200)
+        self.assertFalse(late["cancelled"])
+        self.assertEqual(late["escalation"]["status"], "delivered")
+        # exactly one escalation row and one receiver record
+        self.assertEqual(len(get_escalations(fp)), 1)
+        time.sleep(0.3)
+        self.assertEqual(received_nos()[no]["notification_no"], no)
+
+    def test_11_recovery_before_deadline_stops_clock_and_recovery_still_sends(self):
+        fp = "svc/recover-before-due"
+        set_timeout(30)
+        http("POST", f"{BASE}/api/events",
+             {"fingerprint": fp, "seq": 1, "kind": "firing", "summary": "brief blip"},
+             expect=200)
+        wait_delivered(fp, 1)
+        wait_escalation_status(fp, 1, "scheduled")
+
+        http("POST", f"{BASE}/api/events",
+             {"fingerprint": fp, "seq": 2, "kind": "recovery", "summary": "blip gone"},
+             expect=200)
+        # scheduled escalation cancelled by recovery; recovery notification not blocked
+        esc = wait_escalation_status(fp, 1, "cancelled_recovery")
+        self.assertIsNone(esc["notification_no"])
+        rows = wait_delivered(fp, 2)
+        self.assertEqual([r["kind"] for r in rows], ["firing", "recovery"])
+        self.assertNotIn(f"{fp}#r1:escalation", received_nos())
+
+    def test_12_silenced_never_announced_fault_is_not_timed(self):
+        fp = "svc/silent-no-clock"
+        set_timeout(1)
+        http("POST", f"{BASE}/api/silence",
+             {"duration_seconds": 30, "reason": "maintenance"}, expect=200)
+        http("POST", f"{BASE}/api/events",
+             {"fingerprint": fp, "seq": 1, "kind": "firing", "summary": "silenced fault"},
+             expect=200)
+        time.sleep(1.5)
+        # no firing notification, no deadline, no escalation
+        self.assertEqual(outbox_rows(fp), [])
+        self.assertEqual(get_escalations(fp), [])
+        http("DELETE", f"{BASE}/api/silence", expect=200)
+        # after release the firing is announced and only then the clock starts
+        wait_delivered(fp, 1)
+        esc = wait_escalation_status(fp, 1, "scheduled")
+        self.assertIsNotNone(esc["deadline_ts"])
+
+    def test_13_old_round_ack_never_touches_new_round(self):
+        fp = "svc/round-ack"
+        set_timeout(30)
+        # round 1 fires and recovers
+        http("POST", f"{BASE}/api/events",
+             {"fingerprint": fp, "seq": 1, "kind": "firing", "summary": "r1"}, expect=200)
+        wait_delivered(fp, 1)
+        wait_escalation_status(fp, 1, "scheduled")
+        http("POST", f"{BASE}/api/events",
+             {"fingerprint": fp, "seq": 2, "kind": "recovery", "summary": "r1 rec"}, expect=200)
+        wait_escalation_status(fp, 1, "cancelled_recovery")
+        # round 2 re-triggers: fresh clock, independent escalation row
+        http("POST", f"{BASE}/api/events",
+             {"fingerprint": fp, "seq": 3, "kind": "firing", "summary": "r2"}, expect=200)
+        wait_delivered(fp, 3)
+        wait_escalation_status(fp, 2, "scheduled")
+
+        # acknowledging the OLD round 1 cannot cancel round 2's schedule
+        _, old = ack(fp, 1, expect=200)
+        self.assertFalse(old["cancelled"])
+        self.assertEqual(old["escalation"]["status"], "cancelled_recovery")
+        self.assertEqual(get_escalations(fp)[0]["status"], "scheduled")
+
+        # an ack for a round that does not exist yet is rejected
+        ack(fp, 99, expect=409)
+        # ack for an unknown fingerprint is rejected as well
+        http("POST", f"{BASE}/api/alerts/nope/acknowledge", {"round": 1}, expect=409)
+
+        # current-round ack without explicit round defaults to the current round
+        _, cur = ack(fp, expect=200)
+        self.assertEqual(cur["round"], 2)
+        self.assertTrue(cur["cancelled"])
+
+    def test_14_in_flight_escalation_survives_ack_recovery_and_restart(self):
+        fp = "svc/inflight"
+        set_timeout(1)
+        http("POST", f"{BASE}/api/events",
+             {"fingerprint": fp, "seq": 1, "kind": "firing", "summary": "sticky escalation"},
+             expect=200)
+        wait_delivered(fp, 1)
+        esc = wait_escalation_status(fp, 1, ("in_flight", "delivered"), timeout=8)
+        no = esc["notification_no"]
+
+        # both an ack and a recovery arrive after delivery started: the record
+        # stays in_flight/delivered and the recovery notification still goes out
+        ack(fp, 1, expect=200)
+        http("POST", f"{BASE}/api/events",
+             {"fingerprint": fp, "seq": 2, "kind": "recovery", "summary": "recovered late"},
+             expect=200)
+        wait_delivered(fp, 3)  # firing, escalation, recovery all delivered
+        final = next(e for e in get_escalations(fp) if e["round"] == 1)
+        self.assertEqual(final["status"], "delivered")
+        self.assertEqual(final["notification_no"], no)
+        # the receiver keeps exactly one record for the stable escalation number
+        self.assertIn(no, received_nos())
+
+        # restart both services: deadline, ack and escalation state persist
+        self.alert_server.stop_event.set()
+        self.alert_server.shutdown()
+        self.alert_server.server_close()
+        self.notifier_server.shutdown()
+        self.notifier_server.server_close()
+        time.sleep(0.2)
+        type(self).notifier_server = run_notifier_service("127.0.0.1", NOTIFIER_PORT)
+        type(self).alert_server = run_alert_service("127.0.0.1", ALERT_PORT)
+        wait_until("services healthy after restart", lambda: (
+            http("GET", f"{BASE}/health")[0] == 200
+            and http("GET", f"{NOTIFIER}/health")[0] == 200
+        ))
+        after = next(e for e in get_escalations(fp) if e["round"] == 1)
+        self.assertEqual(after["status"], "delivered")
+        self.assertEqual(after["notification_no"], no)
+        self.assertIsNotNone(get_alert(fp)["acknowledged_at"])
+        self.assertIn(no, received_nos())
+
+    def test_15_settings_apply_only_to_future_rounds_and_validation(self):
+        _, settings = http("GET", f"{BASE}/api/settings", expect=200)
+        self.assertIn("ack_timeout_seconds", settings)
+        _, updated = set_timeout(12, expect=200)
+        self.assertEqual(updated["ack_timeout_seconds"], 12)
+        # zero is allowed and means escalation disabled
+        self.assertEqual(set_timeout(0, expect=200)[1]["ack_timeout_seconds"], 0)
+        # negative rejected at the HTTP layer (stdlib runner -> 422)
+        http("PUT", f"{BASE}/api/settings", {"ack_timeout_seconds": -5}, expect=422)
+        set_timeout(30)
+
+        fp = "svc/no-timeout"
+        set_timeout(0)
+        http("POST", f"{BASE}/api/events",
+             {"fingerprint": fp, "seq": 1, "kind": "firing", "summary": "escalation off"},
+             expect=200)
+        wait_delivered(fp, 1)
+        time.sleep(0.5)
+        self.assertEqual(get_escalations(fp), [])
+        set_timeout(30)
 
 
 if __name__ == "__main__":

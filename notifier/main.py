@@ -23,7 +23,7 @@ class NotificationIn(BaseModel):
     notification_no: str = Field(min_length=1)
     fingerprint: str = Field(min_length=1)
     round: int = Field(ge=1)
-    kind: Literal["firing", "recovery"]
+    kind: Literal["firing", "recovery", "escalation"]
     summary: str = Field(min_length=1)
 
 

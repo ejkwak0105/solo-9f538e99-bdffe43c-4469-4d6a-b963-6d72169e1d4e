@@ -7,6 +7,10 @@ services:
       ALERT_DB_PATH: /data/alerts.db
       NOTIFIER_URL: http://notifier:8001
       WORKER_INTERVAL_SECONDS: "0.5"
+      # Default confirmation time limit (seconds) for subsequent firing
+      # rounds; can be changed at runtime via PUT /api/settings. 0 disables
+      # overdue backup escalation.
+      ACK_TIMEOUT_SECONDS: "60"
       LOSE_FIRST_N: "1"
     ports:
       - "8000:8000"

@@ -46,8 +46,10 @@ def validate_notification(payload: Any) -> dict:
     if not isinstance(fp, str) or not fp.strip():
         raise NotifierReject("invalid_payload", "fingerprint must be a non-empty string")
     kind = payload.get("kind")
-    if kind not in ("firing", "recovery"):
-        raise NotifierReject("invalid_payload", "kind must be 'firing' or 'recovery'")
+    if kind not in ("firing", "recovery", "escalation"):
+        raise NotifierReject(
+            "invalid_payload", "kind must be 'firing', 'recovery' or 'escalation'"
+        )
     round_no = payload.get("round")
     if isinstance(round_no, bool) or not isinstance(round_no, int) or round_no < 1:
         raise NotifierReject("invalid_payload", "round must be a positive integer")
